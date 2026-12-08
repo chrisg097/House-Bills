@@ -1,0 +1,251 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta name="theme-color" content="#0f172a" />
+  <title>Household Bills</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+</head>
+<body class="bg-slate-50 text-slate-900 min-h-screen pb-24 antialiased">
+
+  <!-- ==================== 1. PIN & USER SELECTOR SCREEN ==================== -->
+  <div id="auth-screen" class="min-h-screen flex items-center justify-center p-4">
+    <div class="w-full max-w-sm bg-white rounded-2xl shadow-sm border border-slate-200 p-6">
+      <div class="text-center mb-6">
+        <div class="w-12 h-12 rounded-xl bg-slate-900 text-white flex items-center justify-center mx-auto mb-3 font-bold text-lg">
+          3×
+        </div>
+        <h1 class="text-xl font-bold text-slate-900">Household Expenses</h1>
+        <p id="auth-subtitle" class="text-sm text-slate-500 mt-1">Enter your shared household PIN</p>
+      </div>
+
+      <!-- Step A: PIN Form -->
+      <form id="pin-form" class="space-y-4">
+        <input
+          id="pin-input"
+          type="password"
+          inputmode="numeric"
+          maxlength="8"
+          placeholder="••••"
+          required
+          class="w-full text-center text-2xl tracking-[0.5em] font-semibold py-3 px-4 rounded-xl border border-slate-300 focus:outline-none focus:ring-2 focus:ring-slate-900"
+        />
+        <p id="pin-error" class="text-xs text-rose-600 text-center hidden">Invalid PIN. Please try again.</p>
+        <button
+          type="submit"
+          id="pin-submit-btn"
+          class="w-full py-3 rounded-xl bg-slate-900 text-white font-semibold text-sm hover:bg-slate-800 transition"
+        >
+          Unlock Household
+        </button>
+      </form>
+
+      <!-- Step B: User Selector (shown after valid PIN) -->
+      <div id="user-picker" class="hidden space-y-3">
+        <div id="user-picker-list" class="space-y-2"></div>
+        <button
+          type="button"
+          id="reset-pin-btn"
+          class="w-full text-xs text-slate-400 hover:text-slate-600 pt-2"
+        >
+          Use a different PIN
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== 2. MAIN APP SHELL ==================== -->
+  <div id="app-shell" class="hidden max-w-xl mx-auto">
+
+    <!-- Top Header -->
+    <header class="sticky top-0 z-20 bg-white/90 backdrop-blur border-b border-slate-200 px-4 py-3 flex items-center justify-between">
+      <div>
+        <h1 class="font-bold text-base text-slate-900 leading-tight">Household Split</h1>
+        <p id="period-total-label" class="text-xs text-slate-500">Loading...</p>
+      </div>
+      <div class="flex items-center gap-2">
+        <button
+          id="switch-user-btn"
+          title="Switch active user"
+          class="flex items-center gap-2 px-3 py-1.5 rounded-full bg-slate-100 hover:bg-slate-200 text-xs font-medium text-slate-800 transition"
+        >
+          <span id="active-user-dot" class="w-2.5 h-2.5 rounded-full bg-blue-600"></span>
+          <span id="active-user-name">User</span>
+        </button>
+        <button
+          id="lock-app-btn"
+          title="Lock app"
+          class="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100"
+        >
+          <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect>
+            <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <main class="p-4 space-y-5">
+
+      <!-- Net Balances Grid -->
+      <section>
+        <div class="flex items-center justify-between mb-2">
+          <h2 class="text-xs font-semibold uppercase tracking-wider text-slate-500">Live Net Balances</h2>
+          <span class="text-[11px] text-slate-400">All-time running</span>
+        </div>
+        <div id="balances-grid" class="grid grid-cols-3 gap-2.5"></div>
+      </section>
+
+      <!-- Minimum-Transfer Conciliation Card -->
+      <section class="bg-white rounded-2xl border border-slate-200 p-4 shadow-xs">
+        <div class="flex items-center justify-between mb-2.5">
+          <h2 class="text-xs font-semibold uppercase tracking-wider text-slate-500">Suggested Conciliation</h2>
+          <span class="text-[11px] text-slate-400">Min. transfers</span>
+        </div>
+        <div id="conciliation-list" class="space-y-2"></div>
+      </section>
+
+      <!-- Period Filter Tabs -->
+      <section>
+        <div class="flex items-center justify-between gap-2 mb-3">
+          <div class="inline-flex rounded-xl bg-slate-200/70 p-1 text-xs font-medium">
+            <button data-period="week" class="period-tab px-3 py-1.5 rounded-lg bg-white text-slate-900 shadow-2xs">This Week</button>
+            <button data-period="month" class="period-tab px-3 py-1.5 rounded-lg text-slate-600">This Month</button>
+            <button data-period="last_month" class="period-tab px-3 py-1.5 rounded-lg text-slate-600">Last Month</button>
+            <button data-period="all" class="period-tab px-3 py-1.5 rounded-lg text-slate-600">All</button>
+          </div>
+        </div>
+
+        <!-- Category Mini Breakdown -->
+        <div id="category-summary" class="grid grid-cols-4 gap-2 mb-4 text-center"></div>
+
+        <!-- Activity Feed (Expenses + Settlements) -->
+        <div class="flex items-center justify-between mb-2">
+          <h2 class="text-xs font-semibold uppercase tracking-wider text-slate-500">Activity</h2>
+          <span id="activity-count" class="text-xs text-slate-400">0 items</span>
+        </div>
+        <div id="activity-feed" class="space-y-2.5"></div>
+      </section>
+
+    </main>
+
+    <!-- Floating Add Expense Button -->
+    <div class="fixed bottom-5 inset-x-0 flex justify-center pointer-events-none z-20">
+      <button
+        id="open-expense-modal-btn"
+        class="pointer-events-auto flex items-center gap-2 px-5 py-3.5 rounded-full bg-slate-900 text-white font-semibold text-sm shadow-lg hover:bg-slate-800 active:scale-95 transition"
+      >
+        <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2.5" viewBox="0 0 24 24">
+          <path d="M12 5v14M5 12h14"></path>
+        </svg>
+        Add Expense
+      </button>
+    </div>
+  </div>
+
+  <!-- ==================== 3. ADD EXPENSE MODAL ==================== -->
+  <div id="expense-modal" class="fixed inset-0 z-30 bg-slate-900/50 hidden items-end sm:items-center justify-center p-0 sm:p-4">
+    <div class="bg-white w-full max-w-lg rounded-t-3xl sm:rounded-2xl max-h-[92vh] overflow-y-auto p-5 shadow-xl">
+      <div class="flex items-center justify-between pb-3 border-b border-slate-100">
+        <h2 class="text-base font-bold text-slate-900">New Shared Expense</h2>
+        <button id="close-expense-modal-btn" class="p-1.5 rounded-lg text-slate-400 hover:text-slate-700">✕</button>
+      </div>
+
+      <form id="expense-form" class="space-y-4 mt-4">
+        <!-- Hook point for Step 3 Receipt Upload + OCR -->
+        <div id="receipt-upload-slot"></div>
+
+        <div class="grid grid-cols-3 gap-3">
+          <div class="col-span-2">
+            <label class="block text-xs font-medium text-slate-600 mb-1">Description</label>
+            <input
+              id="exp-title"
+              type="text"
+              required
+              placeholder="e.g., Tesco groceries, Octopus Energy"
+              class="w-full px-3 py-2.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-slate-900"
+            />
+          </div>
+          <div>
+            <label class="block text-xs font-medium text-slate-600 mb-1">Total (£)</label>
+            <input
+              id="exp-amount"
+              type="number"
+              step="0.01"
+              min="0.01"
+              required
+              placeholder="0.00"
+              class="w-full px-3 py-2.5 rounded-xl border border-slate-300 text-sm font-semibold focus:outline-none focus:ring-2 focus:ring-slate-900"
+            />
+          </div>
+        </div>
+
+        <div class="grid grid-cols-3 gap-3">
+          <div>
+            <label class="block text-xs font-medium text-slate-600 mb-1">Category</label>
+            <select id="exp-category" class="w-full px-2.5 py-2.5 rounded-xl border border-slate-300 text-sm bg-white">
+              <option value="groceries">Groceries</option>
+              <option value="utilities">Utilities</option>
+              <option value="household">Household</option>
+              <option value="other">Other</option>
+            </select>
+          </div>
+          <div>
+            <label class="block text-xs font-medium text-slate-600 mb-1">Paid By</label>
+            <select id="exp-paid-by" class="w-full px-2.5 py-2.5 rounded-xl border border-slate-300 text-sm bg-white"></select>
+          </div>
+          <div>
+            <label class="block text-xs font-medium text-slate-600 mb-1">Date</label>
+            <input
+              id="exp-date"
+              type="date"
+              required
+              class="w-full px-2.5 py-2.5 rounded-xl border border-slate-300 text-sm"
+            />
+          </div>
+        </div>
+
+        <!-- Split Mode Selector -->
+        <div class="bg-slate-50 rounded-2xl p-3.5 border border-slate-200 space-y-3">
+          <div class="flex items-center justify-between">
+            <span class="text-xs font-semibold text-slate-700">Split Method</span>
+            <div class="inline-flex rounded-lg bg-slate-200/80 p-0.5 text-xs font-medium">
+              <button type="button" data-split-mode="equal" class="split-mode-btn px-2.5 py-1 rounded-md bg-white text-slate-900 shadow-2xs">Equal</button>
+              <button type="button" data-split-mode="percentage" class="split-mode-btn px-2.5 py-1 rounded-md text-slate-600">%</button>
+              <button type="button" data-split-mode="exact" class="split-mode-btn px-2.5 py-1 rounded-md text-slate-600">Exact £</button>
+            </div>
+          </div>
+
+          <!-- Dynamic User Split Rows -->
+          <div id="split-rows" class="space-y-2"></div>
+
+          <!-- Validation Status Bar -->
+          <div id="split-status" class="text-xs font-medium pt-1 border-t border-slate-200 flex items-center justify-between"></div>
+        </div>
+
+        <div>
+          <label class="block text-xs font-medium text-slate-600 mb-1">Notes (optional)</label>
+          <input
+            id="exp-notes"
+            type="text"
+            placeholder="Any extra context..."
+            class="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm"
+          />
+        </div>
+
+        <button
+          type="submit"
+          id="save-expense-btn"
+          class="w-full py-3 rounded-xl bg-slate-900 text-white font-semibold text-sm hover:bg-slate-800 disabled:opacity-40 disabled:cursor-not-allowed transition"
+        >
+          Save Expense
+        </button>
+      </form>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>
