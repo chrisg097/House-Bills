@@ -20,6 +20,12 @@ let pendingReceiptBlob = null;
 let pendingReceiptPreviewUrl = null;
 let activeScanToken = 0;
 let activeLightboxUrl = null;
+let editingExpenseId = null;
+let existingReceiptPath = null;
+let removeExistingReceipt = false;
+let filterCategory = 'all';
+let filterPayer = 'all';
+let filterSearch = '';
 
 // ============================================================================
 // INITIALIZATION & AUTH FLOW
@@ -127,6 +133,11 @@ async function enterDashboard() {
 
   document.getElementById('auth-screen').classList.add('hidden');
   document.getElementById('app-shell').classList.remove('hidden');
+
+  const payerFilter = document.getElementById('filter-payer');
+  payerFilter.innerHTML =
+    `<option value="all">All Payers</option>` +
+    users.map((u) => `<option value="${u.id}">${escapeHtml(u.name)}</option>`).join('');
 
   await refreshAllData();
 }
@@ -305,19 +316,19 @@ function getDateRangeForPeriod(period) {
 
 function renderFeedAndSummary() {
   const range = getDateRangeForPeriod(currentPeriod);
-  const filteredExpenses = expenses.filter(
+  const periodExpenses = expenses.filter(
     (e) => e.expense_date >= range.start && e.expense_date <= range.end
   );
-  const filteredSettlements = settlements.filter(
+  const periodSettlements = settlements.filter(
     (s) => s.settled_date >= range.start && s.settled_date <= range.end
   );
 
-  // Header total
-  const periodSum = filteredExpenses.reduce((acc, e) => acc + Number(e.total_amount), 0);
+  // Header total (always reflects full period spend)
+  const periodSum = periodExpenses.reduce((acc, e) => acc + Number(e.total_amount), 0);
   document.getElementById('period-total-label').textContent =
     `${range.label} spend: ${CURRENCY}${periodSum.toFixed(2)}`;
 
-  // Category summary
+  // Category summary cards (clickable to toggle category filter)
   const cats = [
     { key: 'groceries', label: 'Groceries' },
     { key: 'utilities', label: 'Utilities' },
@@ -326,37 +337,78 @@ function renderFeedAndSummary() {
   ];
   document.getElementById('category-summary').innerHTML = cats
     .map((c) => {
-      const sum = filteredExpenses
+      const sum = periodExpenses
         .filter((e) => e.category === c.key)
         .reduce((acc, e) => acc + Number(e.total_amount), 0);
+      const isSelected = filterCategory === c.key;
       return `
-        <div class="bg-white rounded-xl border border-slate-200/80 py-2 px-1">
-          <div class="text-[10px] text-slate-400 uppercase font-medium">${c.label}</div>
-          <div class="text-xs font-bold text-slate-800 mt-0.5">${CURRENCY}${sum.toFixed(2)}</div>
-        </div>
+        <button
+          type="button"
+          data-quick-category="${c.key}"
+          class="rounded-xl border py-2 px-1 text-center transition ${
+            isSelected
+              ? 'bg-slate-900 border-slate-900 text-white'
+              : 'bg-white border-slate-200/80 text-slate-800 hover:border-slate-300'
+          }"
+        >
+          <div class="text-[10px] uppercase font-medium ${isSelected ? 'text-slate-300' : 'text-slate-400'}">${c.label}</div>
+          <div class="text-xs font-bold mt-0.5">${CURRENCY}${sum.toFixed(2)}</div>
+        </button>
       `;
     })
     .join('');
 
-  // Merge expenses and settlements chronologically
+  const userMap = Object.fromEntries(users.map((u) => [u.id, u]));
+  const query = filterSearch.trim().toLowerCase();
+  const hasActiveFilters = filterCategory !== 'all' || filterPayer !== 'all' || query !== '';
+
+  document.getElementById('clear-filters-btn').classList.toggle('hidden', !hasActiveFilters);
+
+  // Apply category, payer, and text filters to expenses
+  const filteredExpenses = periodExpenses.filter((e) => {
+    if (filterCategory !== 'all' && e.category !== filterCategory) return false;
+    if (filterPayer !== 'all' && e.paid_by !== filterPayer) return false;
+    if (query) {
+      const payerName = (userMap[e.paid_by]?.name || '').toLowerCase();
+      const haystack = `${e.title} ${e.notes || ''} ${e.category} ${payerName}`.toLowerCase();
+      if (!haystack.includes(query)) return false;
+    }
+    return true;
+  });
+
+  // Apply payer/search filters to settlements (hide settlements when filtering by expense category)
+  const filteredSettlements = periodSettlements.filter((s) => {
+    if (filterCategory !== 'all') return false;
+    if (filterPayer !== 'all' && s.from_user !== filterPayer && s.to_user !== filterPayer) return false;
+    if (query) {
+      const fromName = (userMap[s.from_user]?.name || '').toLowerCase();
+      const toName = (userMap[s.to_user]?.name || '').toLowerCase();
+      const haystack = `settlement ${fromName} ${toName} ${s.notes || ''}`.toLowerCase();
+      if (!haystack.includes(query)) return false;
+    }
+    return true;
+  });
+
   const combined = [
     ...filteredExpenses.map((e) => ({ type: 'expense', date: e.expense_date, created: e.created_at, data: e })),
     ...filteredSettlements.map((s) => ({ type: 'settlement', date: s.settled_date, created: s.created_at, data: s }))
   ].sort((a, b) => (b.date !== a.date ? b.date.localeCompare(a.date) : b.created.localeCompare(a.created)));
 
-  document.getElementById('activity-count').textContent = `${combined.length} items`;
+  const filteredSum = filteredExpenses.reduce((acc, e) => acc + Number(e.total_amount), 0);
+  document.getElementById('activity-count').textContent = hasActiveFilters
+    ? `${combined.length} matching · ${CURRENCY}${filteredSum.toFixed(2)}`
+    : `${combined.length} items`;
+
   const feed = document.getElementById('activity-feed');
 
   if (combined.length === 0) {
     feed.innerHTML = `
       <div class="bg-white rounded-2xl border border-dashed border-slate-300 p-8 text-center text-sm text-slate-400">
-        No expenses or settlements in this period.
+        ${hasActiveFilters ? 'No matching expenses found for these filters.' : 'No expenses or settlements in this period.'}
       </div>
     `;
     return;
   }
-
-  const userMap = Object.fromEntries(users.map((u) => [u.id, u]));
 
   feed.innerHTML = combined
     .map((item) => {
@@ -395,8 +447,8 @@ function renderFeedAndSummary() {
       return `
         <div class="bg-white rounded-2xl border border-slate-200 p-3.5 shadow-2xs">
           <div class="flex items-start justify-between gap-2">
-            <div>
-              <div class="flex items-center gap-2">
+            <div class="min-w-0">
+              <div class="flex items-center gap-2 flex-wrap">
                 <span class="font-semibold text-sm text-slate-900">${escapeHtml(e.title)}</span>
                 <span class="text-[10px] uppercase tracking-wide px-2 py-0.5 rounded-full bg-slate-100 text-slate-600 font-medium">
                   ${escapeHtml(e.category)}
@@ -405,17 +457,11 @@ function renderFeedAndSummary() {
               <div class="text-xs text-slate-500 mt-1">
                 Paid by <span class="font-medium text-slate-700">${escapeHtml(payer)}</span> · ${e.expense_date}
               </div>
+              ${e.notes ? `<div class="text-[11px] text-slate-400 mt-1 truncate">${escapeHtml(e.notes)}</div>` : ''}
             </div>
-            <div class="text-right shrink-0">
+            <div class="text-right shrink-0 flex flex-col items-end">
               <div class="font-bold text-sm text-slate-900">${CURRENCY}${Number(e.total_amount).toFixed(2)}</div>
-              <button
-                type="button"
-                data-delete-expense="${e.id}"
-                class="text-[11px] text-slate-400 hover:text-rose-600 mt-1"
-              >Delete</button>
-              <div class="text-right shrink-0 flex flex-col items-end">
-              <div class="font-bold text-sm text-slate-900">${CURRENCY}${Number(e.total_amount).toFixed(2)}</div>
-              <div class="flex items-center gap-2 mt-1">
+              <div class="flex items-center gap-2.5 mt-1">
                 ${
                   e.receipt_path
                     ? `<button
@@ -428,12 +474,16 @@ function renderFeedAndSummary() {
                 }
                 <button
                   type="button"
+                  data-edit-expense="${e.id}"
+                  class="text-[11px] font-medium text-slate-600 hover:text-slate-900"
+                >Edit</button>
+                <button
+                  type="button"
                   data-delete-expense="${e.id}"
                   data-delete-receipt="${escapeHtml(e.receipt_path || '')}"
                   class="text-[11px] text-slate-400 hover:text-rose-600"
                 >Delete</button>
               </div>
-            </div>
             </div>
           </div>
           <div class="mt-2 pt-2 border-t border-slate-100 text-[11px] text-slate-500 flex items-center justify-between">
@@ -450,10 +500,16 @@ function renderFeedAndSummary() {
 // FLEXIBLE SPLIT CALCULATOR & EXPENSE MODAL
 // ============================================================================
 function openExpenseModal() {
+  editingExpenseId = null;
+  existingReceiptPath = null;
+  removeExistingReceipt = false;
+
   const modal = document.getElementById('expense-modal');
   modal.classList.remove('hidden');
   modal.classList.add('flex');
 
+  document.getElementById('expense-modal-title').textContent = 'New Shared Expense';
+  document.getElementById('save-expense-btn').textContent = 'Save Expense';
   document.getElementById('expense-form').reset();
   resetReceiptState();
   document.getElementById('exp-date').value = new Date().toISOString().slice(0, 10);
@@ -468,8 +524,45 @@ function openExpenseModal() {
   setSplitMode('equal');
 }
 
+function openEditExpenseModal(expenseId) {
+  const exp = expenses.find((item) => item.id === expenseId);
+  if (!exp) return;
+
+  editingExpenseId = exp.id;
+  existingReceiptPath = exp.receipt_path || null;
+  removeExistingReceipt = false;
+
+  const modal = document.getElementById('expense-modal');
+  modal.classList.remove('hidden');
+  modal.classList.add('flex');
+
+  document.getElementById('expense-modal-title').textContent = 'Edit Expense';
+  document.getElementById('save-expense-btn').textContent = 'Update Expense';
+  document.getElementById('expense-form').reset();
+  resetReceiptState();
+
+  document.getElementById('exp-title').value = exp.title;
+  document.getElementById('exp-amount').value = Number(exp.total_amount).toFixed(2);
+  document.getElementById('exp-category').value = exp.category;
+  document.getElementById('exp-date').value = exp.expense_date;
+  document.getElementById('exp-notes').value = exp.notes || '';
+
+  const paidBySelect = document.getElementById('exp-paid-by');
+  paidBySelect.innerHTML = users
+    .map(
+      (u) => `<option value="${u.id}" ${u.id === exp.paid_by ? 'selected' : ''}>${escapeHtml(u.name)}</option>`
+    )
+    .join('');
+
+  setSplitMode(exp.split_mode, exp.expense_splits || []);
+}
+
 function closeExpenseModal() {
-    resetReceiptState();
+  editingExpenseId = null;
+  existingReceiptPath = null;
+  removeExistingReceipt = false;
+  resetReceiptState();
+
   const modal = document.getElementById('expense-modal');
   modal.classList.add('hidden');
   modal.classList.remove('flex');
@@ -486,10 +579,14 @@ function resetReceiptState() {
   const slot = document.getElementById('receipt-upload-slot');
   if (!slot) return;
 
+  const hasSavedReceipt = Boolean(existingReceiptPath && !removeExistingReceipt);
+
   slot.innerHTML = `
     <div class="bg-slate-50 rounded-2xl border border-dashed border-slate-300 p-3">
       <div class="flex items-center justify-between gap-2">
-        <span class="text-xs font-medium text-slate-600">Receipt Photo (optional)</span>
+        <span class="text-xs font-medium text-slate-600">
+          ${hasSavedReceipt ? 'Replace Receipt Photo' : 'Receipt Photo (optional)'}
+        </span>
         <div class="flex items-center gap-2">
           <label class="cursor-pointer px-3 py-1.5 rounded-xl bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 transition">
             Camera
@@ -501,6 +598,19 @@ function resetReceiptState() {
           </label>
         </div>
       </div>
+
+      ${
+        hasSavedReceipt
+          ? `<div id="existing-receipt-bar" class="mt-3 pt-3 border-t border-slate-200 flex items-center justify-between text-xs">
+              <span class="text-slate-700 font-medium">Current receipt attached</span>
+              <div class="flex items-center gap-3">
+                <button type="button" id="view-existing-receipt-btn" class="text-blue-600 hover:text-blue-800 font-semibold">View</button>
+                <button type="button" id="remove-existing-receipt-btn" class="text-rose-600 hover:text-rose-700 font-medium">Remove</button>
+              </div>
+            </div>`
+          : ''
+      }
+
       <div id="receipt-attached-box" class="hidden mt-3 pt-3 border-t border-slate-200 flex items-center gap-3">
         <img id="receipt-thumb" alt="Receipt thumbnail" class="w-14 h-14 rounded-xl object-cover border border-slate-200 shrink-0" />
         <div class="flex-1 min-w-0">
@@ -525,6 +635,16 @@ function resetReceiptState() {
     if (e.target.files?.[0]) handleReceiptSelected(e.target.files[0]);
   });
   document.getElementById('remove-receipt-btn').addEventListener('click', resetReceiptState);
+
+  if (hasSavedReceipt) {
+    document.getElementById('view-existing-receipt-btn').addEventListener('click', () => {
+      openReceiptLightbox(existingReceiptPath, document.getElementById('exp-title').value || 'Receipt');
+    });
+    document.getElementById('remove-existing-receipt-btn').addEventListener('click', () => {
+      removeExistingReceipt = true;
+      resetReceiptState();
+    });
+  }
 }
 
 // Scales image to max 1400px longest side and compresses to JPEG (~150-250 KB)
@@ -703,7 +823,7 @@ function applyOcrToForm({ total, date, merchant }) {
     amountInput.value = total;
     recalculateSplits();
   }
-  if (date) {
+  if (date && !editingExpenseId) {
     dateInput.value = date;
   }
   if (merchant && !titleInput.value.trim()) {
@@ -711,7 +831,7 @@ function applyOcrToForm({ total, date, merchant }) {
   }
 }
 
-function setSplitMode(mode) {
+function setSplitMode(mode, prefillSplits = null) {
   splitMode = mode;
   document.querySelectorAll('.split-mode-btn').forEach((btn) => {
     const active = btn.dataset.splitMode === mode;
@@ -722,14 +842,21 @@ function setSplitMode(mode) {
 
   const rowsContainer = document.getElementById('split-rows');
   const defaultPct = (100 / users.length).toFixed(2);
+  const splitMap = prefillSplits
+    ? Object.fromEntries(prefillSplits.map((s) => [s.user_id, s]))
+    : null;
+  const totalForPct = Number(document.getElementById('exp-amount').value || 0);
 
   rowsContainer.innerHTML = users
     .map((u, idx) => {
+      const existing = splitMap ? splitMap[u.id] : null;
+
       if (mode === 'equal') {
+        const isChecked = splitMap ? Number(existing?.owed_amount || 0) > 0 : true;
         return `
           <label class="flex items-center justify-between bg-white px-3 py-2 rounded-xl border border-slate-200 cursor-pointer">
             <div class="flex items-center gap-2.5">
-              <input type="checkbox" class="split-equal-cb rounded text-slate-900" data-user-id="${u.id}" checked />
+              <input type="checkbox" class="split-equal-cb rounded text-slate-900" data-user-id="${u.id}" ${isChecked ? 'checked' : ''} />
               <span class="text-sm font-medium text-slate-800">${escapeHtml(u.name)}</span>
             </div>
             <span class="split-preview-amt text-xs font-semibold text-slate-600" data-preview-user="${u.id}">${CURRENCY}0.00</span>
@@ -738,10 +865,21 @@ function setSplitMode(mode) {
       }
 
       if (mode === 'percentage') {
-        // Make sure initial default sums cleanly to 100.00
-        const initPct = idx === users.length - 1
-          ? (100 - Number(defaultPct) * (users.length - 1)).toFixed(2)
-          : defaultPct;
+        let initPct;
+        if (existing) {
+          initPct =
+            existing.percentage !== null && existing.percentage !== undefined
+              ? Number(existing.percentage).toFixed(2)
+              : totalForPct > 0
+              ? ((Number(existing.owed_amount) / totalForPct) * 100).toFixed(2)
+              : '0.00';
+        } else {
+          initPct =
+            idx === users.length - 1
+              ? (100 - Number(defaultPct) * (users.length - 1)).toFixed(2)
+              : defaultPct;
+        }
+
         return `
           <div class="flex items-center justify-between gap-2 bg-white px-3 py-2 rounded-xl border border-slate-200">
             <span class="text-sm font-medium text-slate-800">${escapeHtml(u.name)}</span>
@@ -765,6 +903,7 @@ function setSplitMode(mode) {
       }
 
       // exact mode
+      const initExact = existing ? Number(existing.owed_amount).toFixed(2) : '';
       return `
         <div class="flex items-center justify-between gap-2 bg-white px-3 py-2 rounded-xl border border-slate-200">
           <span class="text-sm font-medium text-slate-800">${escapeHtml(u.name)}</span>
@@ -775,6 +914,7 @@ function setSplitMode(mode) {
               step="0.01"
               min="0"
               placeholder="0.00"
+              value="${initExact}"
               data-split-exact="${u.id}"
               class="w-full pl-6 pr-2 py-1 text-right text-sm rounded-lg border border-slate-300"
             />
@@ -881,11 +1021,13 @@ async function handleSaveExpense(e) {
   const calc = recalculateSplits();
   if (!calc.valid) return;
 
+  const isEditing = Boolean(editingExpenseId);
   const saveBtn = document.getElementById('save-expense-btn');
   saveBtn.disabled = true;
   saveBtn.textContent = pendingReceiptBlob ? 'Uploading receipt...' : 'Saving...';
 
-  let uploadedReceiptPath = null;
+  let finalReceiptPath = removeExistingReceipt ? null : existingReceiptPath;
+  let oldReceiptToDelete = removeExistingReceipt && existingReceiptPath ? existingReceiptPath : null;
 
   if (pendingReceiptBlob) {
     const folder = new Date().toISOString().slice(0, 7);
@@ -901,13 +1043,15 @@ async function handleSaveExpense(e) {
     if (uploadErr) {
       alert('Receipt upload failed: ' + uploadErr.message);
       saveBtn.disabled = false;
-      saveBtn.textContent = 'Save Expense';
+      saveBtn.textContent = isEditing ? 'Update Expense' : 'Save Expense';
       return;
     }
-    uploadedReceiptPath = filePath;
+
+    if (existingReceiptPath) oldReceiptToDelete = existingReceiptPath;
+    finalReceiptPath = filePath;
   }
 
-  saveBtn.textContent = 'Saving expense...';
+  saveBtn.textContent = isEditing ? 'Updating expense...' : 'Saving expense...';
 
   const payload = {
     title: document.getElementById('exp-title').value.trim(),
@@ -916,25 +1060,45 @@ async function handleSaveExpense(e) {
     paid_by: document.getElementById('exp-paid-by').value,
     expense_date: document.getElementById('exp-date').value,
     split_mode: splitMode,
-    receipt_path: uploadedReceiptPath,
+    receipt_path: finalReceiptPath,
     notes: document.getElementById('exp-notes').value.trim() || null
   };
 
-  const { data: insertedExp, error: expErr } = await db
-    .from('expenses')
-    .insert(payload)
-    .select('id')
-    .single();
+  let targetExpenseId = editingExpenseId;
 
-  if (expErr || !insertedExp) {
-    alert('Failed to save expense: ' + (expErr?.message || 'Unknown error'));
-    saveBtn.disabled = false;
-    saveBtn.textContent = 'Save Expense';
-    return;
+  if (isEditing) {
+    const { error: updErr } = await db
+      .from('expenses')
+      .update(payload)
+      .eq('id', editingExpenseId);
+
+    if (updErr) {
+      alert('Failed to update expense: ' + updErr.message);
+      saveBtn.disabled = false;
+      saveBtn.textContent = 'Update Expense';
+      return;
+    }
+
+    // Replace split rows cleanly
+    await db.from('expense_splits').delete().eq('expense_id', editingExpenseId);
+  } else {
+    const { data: insertedExp, error: expErr } = await db
+      .from('expenses')
+      .insert(payload)
+      .select('id')
+      .single();
+
+    if (expErr || !insertedExp) {
+      alert('Failed to save expense: ' + (expErr?.message || 'Unknown error'));
+      saveBtn.disabled = false;
+      saveBtn.textContent = 'Save Expense';
+      return;
+    }
+    targetExpenseId = insertedExp.id;
   }
 
   const splitRows = calc.splits.map((s) => ({
-    expense_id: insertedExp.id,
+    expense_id: targetExpenseId,
     user_id: s.user_id,
     owed_amount: s.owed_amount,
     percentage: s.percentage
@@ -942,7 +1106,11 @@ async function handleSaveExpense(e) {
 
   const { error: splitErr } = await db.from('expense_splits').insert(splitRows);
   if (splitErr) {
-    alert('Expense created, but splits failed: ' + splitErr.message);
+    alert('Expense saved, but splits failed: ' + splitErr.message);
+  }
+
+  if (oldReceiptToDelete) {
+    await db.storage.from('receipts').remove([oldReceiptToDelete]);
   }
 
   saveBtn.textContent = 'Save Expense';
@@ -1029,11 +1197,17 @@ document.getElementById('pin-form').addEventListener('submit', async (e) => {
     await refreshAllData();
   });
 
-  // View / Delete expense or settlement
+  // View / Edit / Delete expense or settlement
   document.getElementById('activity-feed').addEventListener('click', async (e) => {
     const viewBtn = e.target.closest('[data-view-receipt]');
     if (viewBtn) {
       openReceiptLightbox(viewBtn.dataset.viewReceipt, viewBtn.dataset.receiptTitle);
+      return;
+    }
+
+    const editBtn = e.target.closest('[data-edit-expense]');
+    if (editBtn) {
+      openEditExpenseModal(editBtn.dataset.editExpense);
       return;
     }
 
@@ -1055,6 +1229,41 @@ document.getElementById('pin-form').addEventListener('submit', async (e) => {
       await db.from('settlements').delete().eq('id', setBtn.dataset.deleteSettlement);
       await refreshAllData();
     }
+  });
+
+  // Activity feed filters
+  document.getElementById('filter-search').addEventListener('input', (e) => {
+    filterSearch = e.target.value;
+    renderFeedAndSummary();
+  });
+
+  document.getElementById('filter-category').addEventListener('change', (e) => {
+    filterCategory = e.target.value;
+    renderFeedAndSummary();
+  });
+
+  document.getElementById('filter-payer').addEventListener('change', (e) => {
+    filterPayer = e.target.value;
+    renderFeedAndSummary();
+  });
+
+  document.getElementById('category-summary').addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-quick-category]');
+    if (!btn) return;
+    const cat = btn.dataset.quickCategory;
+    filterCategory = filterCategory === cat ? 'all' : cat;
+    document.getElementById('filter-category').value = filterCategory;
+    renderFeedAndSummary();
+  });
+
+  document.getElementById('clear-filters-btn').addEventListener('click', () => {
+    filterCategory = 'all';
+    filterPayer = 'all';
+    filterSearch = '';
+    document.getElementById('filter-category').value = 'all';
+    document.getElementById('filter-payer').value = 'all';
+    document.getElementById('filter-search').value = '';
+    renderFeedAndSummary();
   });
 
   document.getElementById('close-receipt-modal-btn').addEventListener('click', closeReceiptLightbox);
