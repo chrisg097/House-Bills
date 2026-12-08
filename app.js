@@ -16,6 +16,10 @@ let settlements = [];
 let activeUserId = localStorage.getItem('active_user_id') || null;
 let currentPeriod = 'week';
 let splitMode = 'equal';
+let pendingReceiptBlob = null;
+let pendingReceiptPreviewUrl = null;
+let activeScanToken = 0;
+let activeLightboxUrl = null;
 
 // ============================================================================
 // INITIALIZATION & AUTH FLOW
@@ -42,9 +46,14 @@ async function verifyAndConnect(pin) {
   const tempClient = createClientWithPin(pin);
   const { data, error } = await tempClient.rpc('check_pin', { input_pin: pin });
 
-  if (error || data !== true) {
+  if (error) {
+    console.error('RPC check_pin error:', error);
+    return { ok: false, reason: `Connection/API error: ${error.message}` };
+  }
+
+  if (data !== true) {
     localStorage.removeItem('household_pin');
-    return false;
+    return { ok: false, reason: 'Invalid PIN. Please try again.' };
   }
 
   localStorage.setItem('household_pin', pin);
@@ -55,7 +64,15 @@ async function verifyAndConnect(pin) {
     .select('*')
     .order('created_at', { ascending: true });
 
-  if (userErr || !userRows || userRows.length === 0) return false;
+  if (userErr) {
+    console.error('Users fetch error:', userErr);
+    return { ok: false, reason: `Database error: ${userErr.message}` };
+  }
+
+  if (!userRows || userRows.length === 0) {
+    return { ok: false, reason: 'No users found in public.users table.' };
+  }
+
   users = userRows;
 
   if (activeUserId && users.some((u) => u.id === activeUserId)) {
@@ -63,7 +80,7 @@ async function verifyAndConnect(pin) {
   } else {
     showUserPicker();
   }
-  return true;
+  return { ok: true };
 }
 
 function showAuthScreen() {
@@ -396,6 +413,27 @@ function renderFeedAndSummary() {
                 data-delete-expense="${e.id}"
                 class="text-[11px] text-slate-400 hover:text-rose-600 mt-1"
               >Delete</button>
+              <div class="text-right shrink-0 flex flex-col items-end">
+              <div class="font-bold text-sm text-slate-900">${CURRENCY}${Number(e.total_amount).toFixed(2)}</div>
+              <div class="flex items-center gap-2 mt-1">
+                ${
+                  e.receipt_path
+                    ? `<button
+                        type="button"
+                        data-view-receipt="${escapeHtml(e.receipt_path)}"
+                        data-receipt-title="${escapeHtml(e.title)}"
+                        class="text-[11px] font-medium text-blue-600 hover:text-blue-800"
+                      >Receipt</button>`
+                    : ''
+                }
+                <button
+                  type="button"
+                  data-delete-expense="${e.id}"
+                  data-delete-receipt="${escapeHtml(e.receipt_path || '')}"
+                  class="text-[11px] text-slate-400 hover:text-rose-600"
+                >Delete</button>
+              </div>
+            </div>
             </div>
           </div>
           <div class="mt-2 pt-2 border-t border-slate-100 text-[11px] text-slate-500 flex items-center justify-between">
@@ -417,6 +455,7 @@ function openExpenseModal() {
   modal.classList.add('flex');
 
   document.getElementById('expense-form').reset();
+  resetReceiptState();
   document.getElementById('exp-date').value = new Date().toISOString().slice(0, 10);
 
   const paidBySelect = document.getElementById('exp-paid-by');
@@ -430,9 +469,246 @@ function openExpenseModal() {
 }
 
 function closeExpenseModal() {
+    resetReceiptState();
   const modal = document.getElementById('expense-modal');
   modal.classList.add('hidden');
   modal.classList.remove('flex');
+}
+
+function resetReceiptState() {
+  activeScanToken++;
+  pendingReceiptBlob = null;
+  if (pendingReceiptPreviewUrl) {
+    URL.revokeObjectURL(pendingReceiptPreviewUrl);
+    pendingReceiptPreviewUrl = null;
+  }
+
+  const slot = document.getElementById('receipt-upload-slot');
+  if (!slot) return;
+
+  slot.innerHTML = `
+    <div class="bg-slate-50 rounded-2xl border border-dashed border-slate-300 p-3">
+      <div class="flex items-center justify-between gap-2">
+        <span class="text-xs font-medium text-slate-600">Receipt Photo (optional)</span>
+        <div class="flex items-center gap-2">
+          <label class="cursor-pointer px-3 py-1.5 rounded-xl bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 transition">
+            Camera
+            <input id="receipt-camera-input" type="file" accept="image/*" capture="environment" class="hidden" />
+          </label>
+          <label class="cursor-pointer px-3 py-1.5 rounded-xl bg-white border border-slate-300 text-slate-700 text-xs font-semibold hover:bg-slate-100 transition">
+            Upload
+            <input id="receipt-file-input" type="file" accept="image/*" class="hidden" />
+          </label>
+        </div>
+      </div>
+      <div id="receipt-attached-box" class="hidden mt-3 pt-3 border-t border-slate-200 flex items-center gap-3">
+        <img id="receipt-thumb" alt="Receipt thumbnail" class="w-14 h-14 rounded-xl object-cover border border-slate-200 shrink-0" />
+        <div class="flex-1 min-w-0">
+          <div id="ocr-status-text" class="text-xs font-semibold text-slate-800 truncate">Compressing image...</div>
+          <div id="ocr-sub-text" class="text-[11px] text-slate-500 mt-0.5">Scanning for total and date</div>
+        </div>
+        <button
+          type="button"
+          id="remove-receipt-btn"
+          class="text-xs text-rose-600 hover:text-rose-700 font-medium px-2 py-1"
+        >
+          Remove
+        </button>
+      </div>
+    </div>
+  `;
+
+  document.getElementById('receipt-camera-input').addEventListener('change', (e) => {
+    if (e.target.files?.[0]) handleReceiptSelected(e.target.files[0]);
+  });
+  document.getElementById('receipt-file-input').addEventListener('change', (e) => {
+    if (e.target.files?.[0]) handleReceiptSelected(e.target.files[0]);
+  });
+  document.getElementById('remove-receipt-btn').addEventListener('click', resetReceiptState);
+}
+
+// Scales image to max 1400px longest side and compresses to JPEG (~150-250 KB)
+async function compressImageToCanvas(file, maxDimension = 1400, quality = 0.78) {
+  const bitmap = await createImageBitmap(file);
+  let { width, height } = bitmap;
+
+  if (width > maxDimension || height > maxDimension) {
+    if (width >= height) {
+      height = Math.round((height * maxDimension) / width);
+      width = maxDimension;
+    } else {
+      width = Math.round((width * maxDimension) / height);
+      height = maxDimension;
+    }
+  }
+
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d');
+  ctx.drawImage(bitmap, 0, 0, width, height);
+  bitmap.close();
+
+  const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', quality));
+  return { canvas, blob };
+}
+
+async function handleReceiptSelected(file) {
+  const scanToken = ++activeScanToken;
+  const attachedBox = document.getElementById('receipt-attached-box');
+  const thumbImg = document.getElementById('receipt-thumb');
+  const statusText = document.getElementById('ocr-status-text');
+  const subText = document.getElementById('ocr-sub-text');
+
+  attachedBox.classList.remove('hidden');
+  statusText.textContent = 'Compressing receipt...';
+  subText.textContent = 'Preparing upload & OCR';
+
+  try {
+    const { canvas, blob } = await compressImageToCanvas(file);
+    if (scanToken !== activeScanToken) return;
+
+    pendingReceiptBlob = blob;
+    if (pendingReceiptPreviewUrl) URL.revokeObjectURL(pendingReceiptPreviewUrl);
+    pendingReceiptPreviewUrl = URL.createObjectURL(blob);
+    thumbImg.src = pendingReceiptPreviewUrl;
+
+    const kb = Math.round(blob.size / 1024);
+    statusText.textContent = `Ready (${kb} KB) · Scanning text...`;
+
+    if (!window.Tesseract) {
+      statusText.textContent = `Receipt attached (${kb} KB)`;
+      subText.textContent = 'OCR library unavailable offline';
+      return;
+    }
+
+    const result = await window.Tesseract.recognize(canvas, 'eng', {
+      logger: (m) => {
+        if (scanToken === activeScanToken && m.status === 'recognizing text') {
+          const pct = Math.round((m.progress || 0) * 100);
+          statusText.textContent = `Scanning receipt... ${pct}%`;
+        }
+      }
+    });
+
+    if (scanToken !== activeScanToken) return;
+
+    const parsed = parseReceiptText(result.data.text || '');
+    applyOcrToForm(parsed);
+
+    const summaryParts = [];
+    if (parsed.total) summaryParts.push(`Total: ${CURRENCY}${parsed.total}`);
+    if (parsed.date) summaryParts.push(`Date: ${parsed.date}`);
+
+    statusText.textContent =
+      summaryParts.length > 0
+        ? `Auto-filled (${summaryParts.join(' · ')})`
+        : `Receipt attached (${kb} KB)`;
+    subText.textContent =
+      summaryParts.length > 0
+        ? 'Verify fields below before saving'
+        : 'Could not auto-detect total — enter manually';
+  } catch (err) {
+    console.error('Receipt processing error:', err);
+    if (scanToken === activeScanToken) {
+      statusText.textContent = 'Could not process image';
+      subText.textContent = 'Try another photo or enter details manually';
+    }
+  }
+}
+
+function parseReceiptText(rawText) {
+  const lines = rawText
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  // 1. Extract Total Amount (prioritize lines near bottom with total keywords)
+  let detectedTotal = null;
+  const totalKeywordRegex = /\b(grand\s*total|total\s*due|amount\s*due|to\s*pay|balance\s*due|total|card|visa|mastercard|contactless)\b/i;
+  const excludeKeywordRegex = /\b(subtotal|sub-total|vat|tax|change|cashback|points|clubcard|nectar)\b/i;
+  const moneyRegex = /(?:£|\$|€)?\s*(\d{1,4}[.,]\d{2})\b/g;
+
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i];
+    if (totalKeywordRegex.test(line) && !excludeKeywordRegex.test(line)) {
+      const matches = [...line.matchAll(moneyRegex)];
+      if (matches.length > 0) {
+        const val = parseFloat(matches[matches.length - 1][1].replace(',', '.'));
+        if (val > 0 && val < 10000) {
+          detectedTotal = val.toFixed(2);
+          break;
+        }
+      }
+    }
+  }
+
+  // Fallback: largest plausible decimal amount on receipt
+  if (!detectedTotal) {
+    let maxVal = 0;
+    for (const line of lines) {
+      if (excludeKeywordRegex.test(line)) continue;
+      for (const m of line.matchAll(moneyRegex)) {
+        const val = parseFloat(m[1].replace(',', '.'));
+        if (val > maxVal && val < 5000) maxVal = val;
+      }
+    }
+    if (maxVal > 0) detectedTotal = maxVal.toFixed(2);
+  }
+
+  // 2. Extract Date (YYYY-MM-DD, DD/MM/YYYY, DD-MM-YY, or DD Mon YYYY)
+  let detectedDate = null;
+  const isoMatch = rawText.match(/\b(20\d{2})[-/.](0?[1-9]|1[0-2])[-/.](0?[1-9]|[12]\d|3[01])\b/);
+  const ukMatch = rawText.match(/\b(0?[1-9]|[12]\d|3[01])[-/.](0?[1-9]|1[0-2])[-/.](20\d{2}|\d{2})\b/);
+  const textMonthMatch = rawText.match(
+    /\b(0?[1-9]|[12]\d|3[01])\s+(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+(20\d{2}|\d{2})\b/i
+  );
+
+  if (isoMatch) {
+    detectedDate = `${isoMatch[1]}-${isoMatch[2].padStart(2, '0')}-${isoMatch[3].padStart(2, '0')}`;
+  } else if (ukMatch) {
+    const year = ukMatch[3].length === 2 ? `20${ukMatch[3]}` : ukMatch[3];
+    detectedDate = `${year}-${ukMatch[2].padStart(2, '0')}-${ukMatch[1].padStart(2, '0')}`;
+  } else if (textMonthMatch) {
+    const months = {
+      jan: '01', feb: '02', mar: '03', apr: '04', may: '05', jun: '06',
+      jul: '07', aug: '08', sep: '09', oct: '10', nov: '11', dec: '12'
+    };
+    const mon = months[textMonthMatch[2].slice(0, 3).toLowerCase()];
+    const year = textMonthMatch[3].length === 2 ? `20${textMonthMatch[3]}` : textMonthMatch[3];
+    detectedDate = `${year}-${mon}-${textMonthMatch[1].padStart(2, '0')}`;
+  }
+
+  // 3. Extract Merchant Name from top lines if clean
+  let detectedMerchant = null;
+  for (const line of lines.slice(0, 4)) {
+    const cleaned = line.replace(/[^a-zA-Z0-9 &'()-]/g, '').trim();
+    if (cleaned.length >= 3 && cleaned.length <= 28 && /[a-zA-Z]{3,}/.test(cleaned)) {
+      detectedMerchant = cleaned
+        .toLowerCase()
+        .replace(/\b\w/g, (c) => c.toUpperCase());
+      break;
+    }
+  }
+
+  return { total: detectedTotal, date: detectedDate, merchant: detectedMerchant };
+}
+
+function applyOcrToForm({ total, date, merchant }) {
+  const amountInput = document.getElementById('exp-amount');
+  const dateInput = document.getElementById('exp-date');
+  const titleInput = document.getElementById('exp-title');
+
+  if (total && !amountInput.value) {
+    amountInput.value = total;
+    recalculateSplits();
+  }
+  if (date) {
+    dateInput.value = date;
+  }
+  if (merchant && !titleInput.value.trim()) {
+    titleInput.value = merchant;
+  }
 }
 
 function setSplitMode(mode) {
@@ -607,7 +883,31 @@ async function handleSaveExpense(e) {
 
   const saveBtn = document.getElementById('save-expense-btn');
   saveBtn.disabled = true;
-  saveBtn.textContent = 'Saving...';
+  saveBtn.textContent = pendingReceiptBlob ? 'Uploading receipt...' : 'Saving...';
+
+  let uploadedReceiptPath = null;
+
+  if (pendingReceiptBlob) {
+    const folder = new Date().toISOString().slice(0, 7);
+    const filePath = `${folder}/${crypto.randomUUID()}.jpg`;
+
+    const { error: uploadErr } = await db.storage
+      .from('receipts')
+      .upload(filePath, pendingReceiptBlob, {
+        contentType: 'image/jpeg',
+        upsert: false
+      });
+
+    if (uploadErr) {
+      alert('Receipt upload failed: ' + uploadErr.message);
+      saveBtn.disabled = false;
+      saveBtn.textContent = 'Save Expense';
+      return;
+    }
+    uploadedReceiptPath = filePath;
+  }
+
+  saveBtn.textContent = 'Saving expense...';
 
   const payload = {
     title: document.getElementById('exp-title').value.trim(),
@@ -616,6 +916,7 @@ async function handleSaveExpense(e) {
     paid_by: document.getElementById('exp-paid-by').value,
     expense_date: document.getElementById('exp-date').value,
     split_mode: splitMode,
+    receipt_path: uploadedReceiptPath,
     notes: document.getElementById('exp-notes').value.trim() || null
   };
 
@@ -654,7 +955,7 @@ async function handleSaveExpense(e) {
 // ============================================================================
 function bindEvents() {
   // PIN submit
-  document.getElementById('pin-form').addEventListener('submit', async (e) => {
+document.getElementById('pin-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     const pin = document.getElementById('pin-input').value.trim();
     const errEl = document.getElementById('pin-error');
@@ -664,11 +965,14 @@ function bindEvents() {
     btn.disabled = true;
     btn.textContent = 'Checking...';
 
-    const ok = await verifyAndConnect(pin);
+    const res = await verifyAndConnect(pin);
     btn.disabled = false;
     btn.textContent = 'Unlock Household';
 
-    if (!ok) errEl.classList.remove('hidden');
+    if (!res.ok) {
+      errEl.textContent = res.reason;
+      errEl.classList.remove('hidden');
+    }
   });
 
   // Select user card
@@ -725,12 +1029,22 @@ function bindEvents() {
     await refreshAllData();
   });
 
-  // Delete expense or settlement
+  // View / Delete expense or settlement
   document.getElementById('activity-feed').addEventListener('click', async (e) => {
+    const viewBtn = e.target.closest('[data-view-receipt]');
+    if (viewBtn) {
+      openReceiptLightbox(viewBtn.dataset.viewReceipt, viewBtn.dataset.receiptTitle);
+      return;
+    }
+
     const expBtn = e.target.closest('[data-delete-expense]');
     if (expBtn) {
       if (!confirm('Delete this expense?')) return;
+      const receiptPath = expBtn.dataset.deleteReceipt;
       await db.from('expenses').delete().eq('id', expBtn.dataset.deleteExpense);
+      if (receiptPath) {
+        await db.storage.from('receipts').remove([receiptPath]);
+      }
       await refreshAllData();
       return;
     }
@@ -742,6 +1056,8 @@ function bindEvents() {
       await refreshAllData();
     }
   });
+
+  document.getElementById('close-receipt-modal-btn').addEventListener('click', closeReceiptLightbox);
 
   // Modal open/close & split recalculation
   document.getElementById('open-expense-modal-btn').addEventListener('click', openExpenseModal);
@@ -755,6 +1071,46 @@ function bindEvents() {
   document.getElementById('exp-amount').addEventListener('input', recalculateSplits);
   document.getElementById('split-rows').addEventListener('input', recalculateSplits);
   document.getElementById('split-rows').addEventListener('change', recalculateSplits);
+}
+
+async function openReceiptLightbox(receiptPath, title) {
+  const modal = document.getElementById('receipt-modal');
+  const imgEl = document.getElementById('receipt-preview-img');
+  const loadingEl = document.getElementById('receipt-loading-text');
+  const dlLink = document.getElementById('receipt-download-link');
+
+  document.getElementById('receipt-modal-title').textContent = title || 'Receipt';
+  imgEl.classList.add('hidden');
+  loadingEl.classList.remove('hidden');
+  loadingEl.textContent = 'Loading receipt...';
+  modal.classList.remove('hidden');
+  modal.classList.add('flex');
+
+  // Uses authenticated Supabase client so x-household-pin header satisfies bucket RLS
+  const { data, error } = await db.storage.from('receipts').download(receiptPath);
+  if (error || !data) {
+    loadingEl.textContent = 'Could not load receipt: ' + (error?.message || 'Not found');
+    return;
+  }
+
+  if (activeLightboxUrl) URL.revokeObjectURL(activeLightboxUrl);
+  activeLightboxUrl = URL.createObjectURL(data);
+  imgEl.src = activeLightboxUrl;
+  dlLink.href = activeLightboxUrl;
+  dlLink.download = `${(title || 'receipt').replace(/[^a-z0-9_-]/gi, '_')}.jpg`;
+
+  loadingEl.classList.add('hidden');
+  imgEl.classList.remove('hidden');
+}
+
+function closeReceiptLightbox() {
+  const modal = document.getElementById('receipt-modal');
+  modal.classList.add('hidden');
+  modal.classList.remove('flex');
+  if (activeLightboxUrl) {
+    URL.revokeObjectURL(activeLightboxUrl);
+    activeLightboxUrl = null;
+  }
 }
 
 function escapeHtml(str) {

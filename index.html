@@ -7,6 +7,7 @@
   <title>Household Bills</title>
   <script src="https://cdn.tailwindcss.com"></script>
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+  <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
 </head>
 <body class="bg-slate-50 text-slate-900 min-h-screen pb-24 antialiased">
 
@@ -245,7 +246,35 @@
       </form>
     </div>
   </div>
-
+  
+  <!-- ==================== 4. RECEIPT LIGHTBOX MODAL ==================== -->
+  <div id="receipt-modal" class="fixed inset-0 z-40 bg-slate-900/80 hidden items-center justify-center p-4">
+    <div class="bg-white w-full max-w-lg rounded-2xl overflow-hidden shadow-2xl flex flex-col max-h-[90vh]">
+      <div class="flex items-center justify-between px-4 py-3 border-b border-slate-200">
+        <h3 id="receipt-modal-title" class="text-sm font-bold text-slate-900 truncate">Receipt</h3>
+        <div class="flex items-center gap-2">
+          <a
+            id="receipt-download-link"
+            download="receipt.jpg"
+            class="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-xs font-medium text-slate-700"
+          >
+            Download
+          </a>
+          <button
+            id="close-receipt-modal-btn"
+            type="button"
+            class="p-1.5 rounded-lg text-slate-400 hover:text-slate-700"
+          >
+            ✕
+          </button>
+        </div>
+      </div>
+      <div class="p-3 bg-slate-950 flex-1 overflow-auto flex items-center justify-center min-h-[260px]">
+        <p id="receipt-loading-text" class="text-xs text-slate-300">Loading receipt...</p>
+        <img id="receipt-preview-img" alt="Expense receipt" class="hidden max-h-[72vh] w-auto rounded-lg object-contain" />
+      </div>
+    </div>
+  </div>
   <script src="app.js"></script>
 </body>
 </html>
